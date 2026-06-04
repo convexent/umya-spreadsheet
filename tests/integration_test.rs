@@ -2080,3 +2080,85 @@ fn issue_288() {
     let path = std::path::Path::new("./tests/result_files/r_issue_288.xlsx");
     let _ = umya_spreadsheet::writer::xlsx::write(&book, path);
 }
+
+#[test]
+fn chart_legend_presence_roundtrips() {
+    // A chart whose source xlsx had no `<c:legend>` element (or whose
+    // author explicitly cleared the presence flag) should round-trip
+    // through read → write without re-emitting a default legend block.
+    //
+    // Two directions are tested:
+    //   1. Read a fixture with charts that DO have legends → write → re-
+    //      read → legends still present (no regression).
+    //   2. Same fixture, explicitly `set_legend_present(false)` on each
+    //      chart before write → re-read → no chart legends.
+    use std::io::Read;
+    use umya_spreadsheet::{reader, writer};
+
+    let src_path = std::path::Path::new("./tests/test_files/aaa.xlsx");
+    let out_dir = std::path::Path::new("./tests/result_files");
+    let _ = std::fs::create_dir_all(out_dir);
+
+    // --- Direction 1: legends preserved through round-trip ---
+    let book = reader::xlsx::read(src_path).expect("read aaa.xlsx");
+    let total_charts: usize = book
+        .get_sheet_collection()
+        .iter()
+        .map(|s| s.get_chart_collection().len())
+        .sum();
+    assert!(total_charts > 0, "aaa.xlsx should contain at least one chart");
+
+    let preserve_path = out_dir.join("chart_legend_preserved.xlsx");
+    writer::xlsx::write(&book, &preserve_path).expect("write preserve");
+
+    fn read_chart_xmls(path: &std::path::Path) -> Vec<String> {
+        let mut out = Vec::new();
+        let file = std::fs::File::open(path).expect("open xlsx");
+        let mut zip = zip::ZipArchive::new(file).expect("zip");
+        for i in 0..zip.len() {
+            let mut entry = zip.by_index(i).expect("zip entry");
+            let name = entry.name().to_string();
+            if name.starts_with("xl/charts/chart") && name.ends_with(".xml") {
+                let mut buf = String::new();
+                entry.read_to_string(&mut buf).expect("read chart xml");
+                out.push(buf);
+            }
+        }
+        out
+    }
+
+    let preserved = read_chart_xmls(&preserve_path);
+    assert!(
+        !preserved.is_empty(),
+        "round-tripped workbook should contain chart XML files"
+    );
+    let with_legend = preserved.iter().filter(|x| x.contains("<c:legend>")).count();
+    assert_eq!(
+        with_legend,
+        preserved.len(),
+        "all chart legends should round-trip; got {with_legend}/{} with legends",
+        preserved.len()
+    );
+
+    // --- Direction 2: explicit set_legend_present(false) hides legends ---
+    let mut book2 = reader::xlsx::read(src_path).expect("read aaa.xlsx (#2)");
+    for sheet in book2.get_sheet_collection_mut().iter_mut() {
+        for outer_chart in sheet.get_chart_collection_mut().iter_mut() {
+            outer_chart
+                .get_chart_space_mut()
+                .get_chart_mut()
+                .set_legend_present(false);
+        }
+    }
+    let hidden_path = out_dir.join("chart_legend_hidden.xlsx");
+    writer::xlsx::write(&book2, &hidden_path).expect("write hidden");
+
+    let hidden = read_chart_xmls(&hidden_path);
+    let still_with_legend = hidden.iter().filter(|x| x.contains("<c:legend>")).count();
+    assert_eq!(
+        still_with_legend, 0,
+        "set_legend_present(false) should remove legends; got {still_with_legend}/{} \
+         still emitting <c:legend>",
+        hidden.len()
+    );
+}

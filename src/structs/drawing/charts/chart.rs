@@ -19,7 +19,7 @@ use quick_xml::Reader;
 use quick_xml::Writer;
 use std::io::Cursor;
 
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Debug)]
 pub struct Chart {
     title: Option<Title>,
     auto_title_deleted: AutoTitleDeleted,
@@ -29,9 +29,44 @@ pub struct Chart {
     back_wall: Option<BackWall>,
     plot_area: PlotArea,
     legend: Legend,
+    /// Tracks whether the source xlsx had a `<c:legend>` element (or the
+    /// caller explicitly opted in via `set_legend` / `set_legend_present`).
+    /// When `false`, `write_to` omits the legend block entirely — this is
+    /// how Excel and rust_xlsxwriter signal "no legend on this chart"
+    /// (vs. the `<c:legend><c:delete val="1"/></c:legend>` form). Without
+    /// this guard, a read→write round-trip silently re-emits a default
+    /// legend block on any chart whose source xlsx had none, undoing
+    /// rust_xlsxwriter's `chart.legend().set_hidden()`.
+    ///
+    /// Default is `true` so programmatically-constructed Charts behave
+    /// the same as before this field existed: a fresh `Chart::default()`
+    /// still emits the legend on save.
+    legend_present: bool,
     plot_visible_only: PlotVisibleOnly,
     display_blanks_as: DisplayBlanksAs,
     show_data_labels_over_maximum: ShowDataLabelsOverMaximum,
+}
+
+impl Default for Chart {
+    fn default() -> Self {
+        Self {
+            title: None,
+            auto_title_deleted: AutoTitleDeleted::default(),
+            view_3d: None,
+            floor: None,
+            side_wall: None,
+            back_wall: None,
+            plot_area: PlotArea::default(),
+            legend: Legend::default(),
+            // Backwards-compat: `Chart::default()` historically wrote the
+            // legend on save. Preserve that for code that constructs a
+            // Chart and then mutates it via `get_legend_mut()`.
+            legend_present: true,
+            plot_visible_only: PlotVisibleOnly::default(),
+            display_blanks_as: DisplayBlanksAs::default(),
+            show_data_labels_over_maximum: ShowDataLabelsOverMaximum::default(),
+        }
+    }
 }
 
 impl Chart {
@@ -134,11 +169,36 @@ impl Chart {
     }
 
     pub fn get_legend_mut(&mut self) -> &mut Legend {
+        // Mutable access to the legend implies the caller wants the
+        // legend to appear — flip the presence flag. Without this,
+        // `Chart::default(); chart.get_legend_mut().set_position(...)`
+        // after a read that cleared the flag would silently drop the
+        // legend on save.
+        self.legend_present = true;
         &mut self.legend
     }
 
     pub fn set_legend(&mut self, value: Legend) -> &mut Self {
         self.legend = value;
+        // Explicit `set_legend` is the strongest "I want this legend"
+        // signal — always mark it present.
+        self.legend_present = true;
+        self
+    }
+
+    /// Returns whether the legend block will be emitted on save.
+    pub fn get_legend_present(&self) -> bool {
+        self.legend_present
+    }
+
+    /// Override the legend-presence flag. Use `set_legend_present(false)`
+    /// to suppress the `<c:legend>` element on save without modifying the
+    /// legend's contents — matches Excel's "no legend" toggle and
+    /// rust_xlsxwriter's `chart.legend().set_hidden()`. Call
+    /// `set_legend_present(true)` to force emission (the default for
+    /// programmatically-constructed Charts).
+    pub fn set_legend_present(&mut self, value: bool) -> &mut Self {
+        self.legend_present = value;
         self
     }
 
@@ -193,6 +253,11 @@ impl Chart {
         reader: &mut Reader<R>,
         _e: &BytesStart,
     ) {
+        // Reset legend presence so we can round-trip "no legend in source"
+        // through the writer. Default-constructed Charts have
+        // `legend_present == true` for backwards compatibility; on a real
+        // read we have to start over and let the loop decide.
+        self.legend_present = false;
         xml_read_loop!(
             reader,
             Event::Start(ref e) => match e.name().into_inner() {
@@ -226,6 +291,7 @@ impl Chart {
                 }
                 b"c:legend" => {
                     self.legend.set_attributes(reader, e);
+                    self.legend_present = true;
                 }
                 _ => (),
             },
@@ -288,8 +354,13 @@ impl Chart {
         // c:plotArea
         self.plot_area.write_to(writer, spreadsheet);
 
-        // c:legend
-        self.legend.write_to(writer);
+        // c:legend — gated on `legend_present` so a chart whose source
+        // xlsx had no `<c:legend>` element (or whose author explicitly
+        // hid the legend) round-trips faithfully without re-emitting a
+        // default legend block.
+        if self.legend_present {
+            self.legend.write_to(writer);
+        }
 
         // c:plotVisOnly
         self.plot_visible_only.write_to(writer);
