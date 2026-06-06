@@ -198,6 +198,28 @@ impl CellFormula {
         if self.formula_type.get_value() == &CellFormulaValues::Shared {
             match formula_shared_list.get(self.shared_index.get_value()) {
                 Some((parent_cell_reference_str, token)) => {
+                    // Shared-formula rebasing: each sibling cell expands the
+                    // master's formula text with every RELATIVE reference
+                    // shifted by (sibling_col - master_col, sibling_row -
+                    // master_row). Absolute refs (`$A$1`) stay put.
+                    //
+                    // The previous implementation used
+                    // `adjustment_insert_formula_coordinate`, which has
+                    // INSERT-SHIFT semantics ("shift refs at >= root by N",
+                    // used when a row/column is inserted). That's the wrong
+                    // primitive: for shared siblings, every relative ref
+                    // needs to translate to the new origin regardless of
+                    // its position relative to the master. The
+                    // wrong-primitive choice caused every sibling to evaluate
+                    // against the master's relative cells — visible in the
+                    // K1 ASC 820 workbook as an EOMONTH chain (H43..O43)
+                    // that all collapsed to H43's value (Dec 31 2023)
+                    // instead of advancing year by year.
+                    //
+                    // `adjustment_formula_coordinate` IS the translate-to-
+                    // new-origin primitive umya already ships; it accepts
+                    // signed i32 offsets and shifts every relative ref by
+                    // the offset.
                     let parent_cell = index_from_coordinate(parent_cell_reference_str);
                     let self_cell = index_from_coordinate(cell_reference_str);
                     let parent_col_num = parent_cell.0.unwrap();
@@ -205,22 +227,16 @@ impl CellFormula {
                     let self_col_num = self_cell.0.unwrap();
                     let self_row_num = self_cell.1.unwrap();
 
-                    let root_col_num = parent_col_num;
-                    let root_row_num = parent_row_num;
-                    let offset_col_num = self_col_num - root_col_num;
-                    let offset_row_num = self_row_num - parent_row_num;
+                    let offset_col_num = self_col_num as i32 - parent_col_num as i32;
+                    let offset_row_num = self_row_num as i32 - parent_row_num as i32;
 
                     let mut token_new = token.clone();
-                    let value = adjustment_insert_formula_coordinate(
+                    adjustment_formula_coordinate(
                         &mut token_new,
-                        &root_col_num,
                         &offset_col_num,
-                        &root_row_num,
                         &offset_row_num,
-                        "",
-                        "",
-                        true,
                     );
+                    let value = render(&token_new);
                     self.text_view.set_value(value);
                 }
                 None => {

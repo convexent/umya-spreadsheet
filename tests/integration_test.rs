@@ -2162,3 +2162,65 @@ fn chart_legend_presence_roundtrips() {
         hidden.len()
     );
 }
+
+#[test]
+fn shared_formula_siblings_rebase_relative_references() {
+    // Regression: shared-formula sibling cells (`<f t="shared" si="N"/>`
+    // with no inline text) must have the master's formula expanded with
+    // every RELATIVE reference shifted by `(sibling_col - master_col,
+    // sibling_row - master_row)`. Absolute refs (`$A$1`) stay put.
+    //
+    // The original implementation used `adjustment_insert_formula_coordinate`,
+    // which has insert-shift semantics ("shift refs >= root by N") — not
+    // the right primitive for rebasing relative refs to a new origin. The
+    // wrong primitive caused every sibling to evaluate against the
+    // master's relative cells. Surfaced in the K1 ASC 820 workbook as an
+    // EOMONTH chain (H43..O43) that collapsed to H43's value for every
+    // sibling instead of advancing year by year.
+    use umya_spreadsheet::{reader, writer};
+
+    // Build a tiny workbook in code: A1=10, B1=A1+1 (shared master),
+    // C1..F1 are shared siblings. Save, reload, and verify the
+    // siblings expanded to reference the cells to their left.
+    let mut book = umya_spreadsheet::new_file();
+    let ws = book.get_sheet_mut(&0).unwrap();
+    ws.get_cell_mut("A1").set_value_number(10);
+    // Master at B1: full CellFormula with type=Shared, ref=B1:F1, si=7.
+    let mut master = umya_spreadsheet::CellFormula::default();
+    master.set_text("A1+1");
+    master.set_formula_type(umya_spreadsheet::CellFormulaValues::Shared);
+    master.set_shared_index(7);
+    master.set_reference("B1:F1");
+    ws.get_cell_mut("B1").get_cell_value_mut().set_formula_obj(master);
+    // Siblings: empty-text CellFormula with type=Shared, si=7, no ref.
+    for col in ["C1", "D1", "E1", "F1"] {
+        let mut sib = umya_spreadsheet::CellFormula::default();
+        sib.set_formula_type(umya_spreadsheet::CellFormulaValues::Shared);
+        sib.set_shared_index(7);
+        ws.get_cell_mut(col).get_cell_value_mut().set_formula_obj(sib);
+    }
+
+    let out_dir = std::path::PathBuf::from("./tests/result_files");
+    std::fs::create_dir_all(&out_dir).expect("mkdir result_files");
+    let path = out_dir.join("shared_formula_rebase.xlsx");
+    writer::xlsx::write(&book, &path).expect("write");
+
+    // Round-trip: read back and confirm sibling formulas rebased.
+    let book2 = reader::xlsx::read(&path).expect("read");
+    let ws = book2.get_sheet(&0).unwrap();
+    let expected = [
+        ("B1", "A1+1"),
+        ("C1", "B1+1"),
+        ("D1", "C1+1"),
+        ("E1", "D1+1"),
+        ("F1", "E1+1"),
+    ];
+    for (addr, want) in expected {
+        let cell = ws.get_cell(addr).unwrap_or_else(|| panic!("missing cell {addr}"));
+        let got = cell.get_cell_value().get_formula();
+        assert_eq!(
+            got, want,
+            "shared sibling {addr}: expected formula `{want}`, got `{got}`",
+        );
+    }
+}
